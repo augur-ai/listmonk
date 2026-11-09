@@ -217,7 +217,7 @@ counts AS (
         SELECT 1 FROM subscriber_lists ex
         WHERE ex.subscriber_id = sl.subscriber_id
             AND ex.list_id = ANY(camps.exclude_list_ids)
-            AND ex.status = 'confirmed'
+            AND ex.status != 'unsubscribed'
     )
     GROUP BY camps.id
 ),
@@ -361,7 +361,7 @@ subs AS (
                 SELECT 1 FROM subscriber_lists ex
                 WHERE ex.subscriber_id = s.id
                     AND ex.list_id = ANY($7::INT[])
-                    AND ex.status = 'confirmed'
+                    AND ex.status != 'unsubscribed'
             )
             AND (
                 -- If it's an optin campaign and the list is double-optin, only pick unconfirmed subscribers.

@@ -82,6 +82,7 @@
                   :label="$t('globals.terms.lists')" :placeholder="$t('campaigns.sendToLists')" />
 
                 <list-selector :selected="excludeLists" :all="lists.results" :disabled="!canEdit"
+                  v-if="ffOn('exclude_lists_v2')"
                   :label="$t('campaigns.excludeLists')" :placeholder="$t('campaigns.excludeListsPlaceholder')"
                   :message="$t('campaigns.excludeListsHelp')" @input="onExcludeLists" data-cy="exclude-lists" />
 
@@ -334,6 +335,7 @@ import CampaignPreview from '../components/CampaignPreview.vue';
 import CopyText from '../components/CopyText.vue';
 import Editor from '../components/Editor.vue';
 import ListSelector from '../components/ListSelector.vue';
+import { ffOn } from '../utils';
 import Media from './Media.vue';
 
 export default Vue.extend({
@@ -403,6 +405,8 @@ export default Vue.extend({
   },
 
   methods: {
+    ffOn,
+
     formatDateTime(s) {
       return dayjs(s).format('YYYY-MM-DD HH:mm');
     },

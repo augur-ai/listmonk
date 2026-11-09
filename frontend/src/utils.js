@@ -250,3 +250,9 @@ export default class Utils {
     localStorage.setItem(prefKey, JSON.stringify(p));
   };
 }
+
+// Feature flags: a flag is on when the browser holds the cookie `ff_<key>=on`.
+export const ffOn = (key) => {
+  const cookie = `ff_${key}=on`;
+  return document.cookie.split('; ').some((c) => c === cookie);
+};
