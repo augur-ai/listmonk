@@ -1,4 +1,3 @@
--- lists
 -- name: get-lists
 SELECT * FROM lists WHERE (CASE WHEN $1 = '' THEN 1=1 ELSE type=$1::list_type END)
     AND (CASE WHEN $2 = '' THEN 1=1 ELSE status=$2::list_status END)
@@ -25,18 +24,15 @@ WITH ls AS (
         -- Optional list IDs based on user permission.
         WHEN $8 = TRUE THEN TRUE ELSE id = ANY($9::INT[])
     END
-    OFFSET $10 LIMIT (CASE WHEN $11 < 1 THEN NULL ELSE $11 END)
-),
-statuses AS (
-    SELECT
-        list_id,
-        COALESCE(JSONB_OBJECT_AGG(status, subscriber_count) FILTER (WHERE status IS NOT NULL), '{}') AS subscriber_statuses,
-        SUM(subscriber_count) AS subscriber_count
-    FROM mat_list_subscriber_stats
+), counts AS (
+    SELECT list_id, JSONB_OBJECT_AGG(status, count) AS subscriber_statuses, SUM(count) AS subscriber_count
+    FROM jsonb_to_recordset($12::jsonb) AS s(list_id int, status text, count int)
     GROUP BY list_id
 )
-SELECT ls.*, COALESCE(ss.subscriber_statuses, '{}') AS subscriber_statuses, COALESCE(ss.subscriber_count, 0) AS subscriber_count
-    FROM ls LEFT JOIN statuses ss ON (ls.id = ss.list_id) ORDER BY %order%;
+SELECT ls.*, COALESCE(counts.subscriber_statuses, '{}') AS subscriber_statuses,
+    COALESCE(counts.subscriber_count, 0) AS subscriber_count
+FROM ls LEFT JOIN counts ON ls.id = counts.list_id
+ORDER BY %order%, ls.id OFFSET $10 LIMIT (CASE WHEN $11 < 1 THEN NULL ELSE $11 END);
 
 -- name: get-lists-by-optin
 -- Can have a list of IDs or a list of UUIDs.
@@ -77,7 +73,8 @@ SELECT COUNT(*) FROM l, c;
 UPDATE lists SET updated_at=NOW() WHERE id = ANY($1);
 
 -- name: delete-lists
-DELETE FROM lists
+WITH deleted AS (
+    DELETE FROM lists
 WHERE CASE
     WHEN CARDINALITY($1::INT[]) > 0 THEN id = ANY($1)
     ELSE ($2 = '' OR to_tsvector(name) @@ to_tsquery($2))
@@ -85,5 +82,11 @@ END
 AND CASE
     -- Optional list IDs based on user permission.
     WHEN $3 = TRUE THEN TRUE ELSE id = ANY($4::INT[])
-END;
+END RETURNING id
+)
+INSERT INTO list_membership_cleanup (list_id) SELECT id FROM deleted ON CONFLICT DO NOTHING;
 
+-- name: pending-list-membership-cleanup
+DELETE FROM list_membership_cleanup WHERE list_id IN (
+    SELECT list_id FROM list_membership_cleanup ORDER BY list_id LIMIT 1000 FOR UPDATE SKIP LOCKED
+) RETURNING list_id;

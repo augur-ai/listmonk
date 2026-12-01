@@ -425,7 +425,11 @@ func (c *Core) GetCampaignAnalyticsLinks(campIDs []int, typ, fromDate, toDate st
 
 // RegisterCampaignView registers a subscriber's view on a campaign.
 func (c *Core) RegisterCampaignView(campUUID, subUUID string) error {
-	if _, err := c.q.RegisterCampaignView.Exec(campUUID, subUUID); err != nil {
+	id, err := c.subscriberID(subUUID)
+	if err != nil {
+		return err
+	}
+	if _, err := c.q.RegisterCampaignView.Exec(campUUID, id); err != nil {
 		if pqErr, ok := err.(*pq.Error); ok && pqErr.Column == "campaign_id" {
 			return nil
 		}
@@ -450,7 +454,11 @@ func (c *Core) GetLinkURL(linkUUID string) (string, error) {
 // RegisterCampaignLinkClick registers a subscriber's link click on a campaign.
 func (c *Core) RegisterCampaignLinkClick(linkUUID, campUUID, subUUID string) (string, error) {
 	var url string
-	if err := c.q.RegisterLinkClick.Get(&url, linkUUID, campUUID, subUUID); err != nil {
+	id, err := c.subscriberID(subUUID)
+	if err != nil {
+		return "", err
+	}
+	if err := c.q.RegisterLinkClick.Get(&url, linkUUID, campUUID, id); err != nil {
 		if pqErr, ok := err.(*pq.Error); ok && pqErr.Column == "link_id" {
 			return "", echo.NewHTTPError(http.StatusBadRequest, c.i18n.Ts("public.invalidLink"))
 		}
@@ -472,6 +480,18 @@ func (c *Core) ExportCampaignViews(since time.Time, batchSize int) func() ([]mod
 			return nil, echo.NewHTTPError(http.StatusInternalServerError,
 				c.i18n.Ts("globals.messages.errorFetching", "name", "{globals.terms.analytics}", "error", pqErrMsg(err)))
 		}
+		ids := make([]int, 0, len(out))
+		for _, event := range out {
+			ids = append(ids, event.SubscriberID)
+		}
+		subs, err := c.subscribersByID(ids)
+		if err != nil {
+			return nil, err
+		}
+		for i := range out {
+			sub := subs[out[i].SubscriberID]
+			out[i].SubscriberUUID, out[i].Email, out[i].SubscriberName = sub.UUID, sub.Email, sub.Name
+		}
 		offset += len(out)
 		return out, nil
 	}
@@ -486,6 +506,18 @@ func (c *Core) ExportCampaignLinkClicks(since time.Time, batchSize int) func() (
 			c.log.Printf("error exporting campaign link clicks: %v", err)
 			return nil, echo.NewHTTPError(http.StatusInternalServerError,
 				c.i18n.Ts("globals.messages.errorFetching", "name", "{globals.terms.analytics}", "error", pqErrMsg(err)))
+		}
+		ids := make([]int, 0, len(out))
+		for _, event := range out {
+			ids = append(ids, event.SubscriberID)
+		}
+		subs, err := c.subscribersByID(ids)
+		if err != nil {
+			return nil, err
+		}
+		for i := range out {
+			sub := subs[out[i].SubscriberID]
+			out[i].SubscriberUUID, out[i].Email, out[i].SubscriberName = sub.UUID, sub.Email, sub.Name
 		}
 		offset += len(out)
 		return out, nil

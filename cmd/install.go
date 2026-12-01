@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/knadh/listmonk/internal/substore"
 	"os"
 	"strings"
 
@@ -55,6 +57,12 @@ func install(lastVer string, db *sqlx.DB, fs stuffbin.FileSystem, prompt, idempo
 		}
 	}
 
+	subs := openSubscribers()
+	defer subs.Close(context.Background())
+	if err := subs.CheckEmpty(context.Background()); err != nil {
+		lo.Fatalf("initializing subscriber storage: %v", err)
+	}
+
 	// Migrate the tables.
 	if err := installSchema(lastVer, db, fs); err != nil {
 		lo.Fatalf("error migrating DB schema: %v", err)
@@ -67,7 +75,10 @@ func install(lastVer string, db *sqlx.DB, fs stuffbin.FileSystem, prompt, idempo
 	defList, optinList := installLists(q)
 
 	// Sample subscribers.
-	installSubs(defList, optinList, q)
+	if err := subs.Cutover(context.Background(), db, true); err != nil {
+		lo.Fatalf("initializing subscriber storage: %v", err)
+	}
+	installSubs(defList, optinList, subs)
 
 	// Templates.
 	campTplID, archiveTplID := installTemplates(q)
@@ -163,27 +174,19 @@ func installLists(q *models.Queries) (int, int) {
 	return defList, optinList
 }
 
-func installSubs(defListID, optinListID int, q *models.Queries) {
-	// Sample subscriber.
-	if _, err := q.UpsertSubscriber.Exec(
-		uuid.Must(uuid.NewV4()),
-		"john@example.com",
-		"John Doe",
-		`{"type": "known", "good": true, "city": "Bengaluru"}`,
-		pq.Int64Array{int64(defListID)},
-		models.SubscriptionStatusUnconfirmed,
-		true, true); err != nil {
-		lo.Fatalf("Error creating subscriber: %v", err)
-	}
-	if _, err := q.UpsertSubscriber.Exec(
-		uuid.Must(uuid.NewV4()),
-		"anon@example.com",
-		"Anon Doe",
-		`{"type": "unknown", "good": true, "city": "Bengaluru"}`,
-		pq.Int64Array{int64(optinListID)},
-		models.SubscriptionStatusUnconfirmed,
-		true, true); err != nil {
-		lo.Fatalf("error creating subscriber: %v", err)
+func installSubs(defListID, optinListID int, subs *substore.Store) {
+	for _, sample := range []struct {
+		listID int
+		sub    models.Subscriber
+	}{
+		{defListID, models.Subscriber{Email: "john@example.com", Name: "John Doe",
+			Attribs: models.JSON{"type": "known", "good": true, "city": "Bengaluru"}}},
+		{optinListID, models.Subscriber{Email: "anon@example.com", Name: "Anon Doe",
+			Attribs: models.JSON{"type": "unknown", "good": true, "city": "Bengaluru"}}},
+	} {
+		if _, err := subs.Save(context.Background(), sample.sub, substore.WriteOptions{ListIDs: []int{sample.listID}, Import: true}); err != nil {
+			lo.Fatalf("creating sample subscriber: %v", err)
+		}
 	}
 }
 

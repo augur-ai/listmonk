@@ -95,9 +95,9 @@ func (a *App) ImportSubscribers(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusInternalServerError,
 			a.i18n.Ts("import.errorStarting", "error", err.Error()))
 	}
-	go sess.Start()
 
 	if strings.HasSuffix(strings.ToLower(file.Filename), ".csv") {
+		go sess.Start()
 		go sess.LoadCSV(out.Name(), rune(opt.Delim[0]))
 	} else {
 		// Only 1 CSV from the ZIP is considered. If multiple files have
@@ -112,6 +112,7 @@ func (a *App) ImportSubscribers(c echo.Context) error {
 				a.i18n.Ts("import.errorProcessingZIP", "error", err.Error()))
 		}
 
+		go sess.Start()
 		go sess.LoadCSV(dir+"/"+files[0], rune(opt.Delim[0]))
 	}
 

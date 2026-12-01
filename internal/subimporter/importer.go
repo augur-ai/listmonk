@@ -22,18 +22,12 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/gofrs/uuid/v5"
 	"github.com/knadh/listmonk/internal/i18n"
 	"github.com/knadh/listmonk/internal/utils"
 	"github.com/knadh/listmonk/models"
 	"github.com/lib/pq"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
-)
-
-const (
-	// commitBatchSize is the number of inserts to commit in a single SQL transaction.
-	commitBatchSize = 10000
 )
 
 // Various import statuses.
@@ -51,7 +45,6 @@ const (
 // Importer represents the bulk CSV subscriber import system.
 type Importer struct {
 	opt  Options
-	db   *sql.DB
 	i18n *i18n.I18n
 
 	domainBlocklist       map[string]struct{}
@@ -69,8 +62,7 @@ type Importer struct {
 
 // Options represents import options.
 type Options struct {
-	UpsertStmt         *sql.Stmt
-	BlocklistStmt      *sql.Stmt
+	Save               func(models.Subscriber, SessionOpt) error
 	UpdateListDateStmt *sql.Stmt
 	PostCB             func(subject string, data any) error
 
@@ -82,6 +74,8 @@ type Options struct {
 type Session struct {
 	im       *Importer
 	subQueue chan SubReq
+	stop     <-chan bool
+	loadErr  error
 	log      *log.Logger
 
 	opt SessionOpt
@@ -137,15 +131,13 @@ var (
 )
 
 // New returns a new instance of Importer.
-func New(opt Options, db *sql.DB, i *i18n.I18n) *Importer {
+func New(opt Options, i *i18n.I18n) *Importer {
 	im := Importer{
 		opt:             opt,
-		db:              db,
 		i18n:            i,
 		domainBlocklist: make(map[string]struct{}, len(opt.DomainBlocklist)),
 		domainAllowlist: make(map[string]struct{}, len(opt.DomainAllowlist)),
 		status:          Status{Status: StatusNone, logBuf: bytes.NewBuffer(nil)},
-		stop:            make(chan bool, 1),
 	}
 
 	// Domain blocklist.
@@ -166,8 +158,10 @@ func New(opt Options, db *sql.DB, i *i18n.I18n) *Importer {
 // NewSession returns an new instance of Session. It takes the name
 // of the uploaded file, but doesn't do anything with it but retains it for stats.
 func (im *Importer) NewSession(opt SessionOpt) (*Session, error) {
-	if !im.isDone() {
-		return nil, errors.New("an import is already running")
+	im.Lock()
+	defer im.Unlock()
+	if activeImport(im.status.Status) {
+		return nil, ErrIsImporting
 	}
 
 	// For API backwards compatibility, if the old 'overwrite'
@@ -177,16 +171,15 @@ func (im *Importer) NewSession(opt SessionOpt) (*Session, error) {
 		opt.OverwriteSubStatus = true
 	}
 
-	im.Lock()
 	im.status = Status{Status: StatusImporting,
-		Name:   opt.Filename,
-		logBuf: bytes.NewBuffer(nil)}
-	im.Unlock()
+		Name: opt.Filename, logBuf: bytes.NewBuffer(nil)}
+	im.stop = make(chan bool, 1)
 
 	s := &Session{
 		im:       im,
 		log:      log.New(im.status.logBuf, "", log.Ldate|log.Ltime|log.Lmicroseconds|log.Lshortfile),
-		subQueue: make(chan SubReq, commitBatchSize),
+		subQueue: make(chan SubReq, 1000),
+		stop:     im.stop,
 		opt:      opt,
 	}
 
@@ -234,16 +227,8 @@ func (im *Importer) getStatus() string {
 	return status
 }
 
-// isDone returns true if the importer is working (importing|stopping).
-func (im *Importer) isDone() bool {
-	s := true
-	im.RLock()
-	if im.getStatus() == StatusImporting || im.getStatus() == StatusStopping {
-		s = false
-	}
-	im.RUnlock()
-
-	return s
+func activeImport(status string) bool {
+	return status == StatusImporting || status == StatusStopping
 }
 
 // incrementImportCount sets the Importer's "imported" counter.
@@ -272,107 +257,35 @@ func (im *Importer) sendNotif(status string) error {
 // subscriber entries in the import session are imported. It should be
 // invoked as a goroutine.
 func (s *Session) Start() {
-	var (
-		tx    *sql.Tx
-		stmt  *sql.Stmt
-		err   error
-		total = 0
-		cur   = 0
-	)
-
-	listIDs := make([]int, len(s.opt.ListIDs))
-	copy(listIDs, s.opt.ListIDs)
-
+	status := StatusFinished
 	for sub := range s.subQueue {
-		if cur == 0 {
-			// New transaction batch.
-			tx, err = s.im.db.Begin()
-			if err != nil {
-				s.log.Printf("error creating DB transaction: %v", err)
-				continue
-			}
-
-			if s.opt.Mode == ModeSubscribe {
-				stmt = tx.Stmt(s.im.opt.UpsertStmt)
-			} else {
-				stmt = tx.Stmt(s.im.opt.BlocklistStmt)
-			}
+		if status == StatusFailed {
+			// Drain the queue so that a CSV reader already sending rows can exit.
+			continue
 		}
-
-		uu, err := uuid.NewV4()
-		if err != nil {
-			s.log.Printf("error generating UUID: %v", err)
-			tx.Rollback()
-			break
+		if err := s.im.opt.Save(sub.Subscriber, s.opt); err != nil {
+			s.log.Printf("error importing subscriber: %v", err)
+			status = StatusFailed
+			continue
 		}
-
-		if s.opt.Mode == ModeSubscribe {
-			_, err = stmt.Exec(uu, sub.Email, sub.Name, sub.Attribs, pq.Array(listIDs), s.opt.SubStatus, s.opt.OverwriteUserInfo, s.opt.OverwriteSubStatus)
-		} else if s.opt.Mode == ModeBlocklist {
-			_, err = stmt.Exec(uu, sub.Email, sub.Name, sub.Attribs)
-		}
-		if err != nil {
-			s.log.Printf("error executing insert: %v", err)
-			tx.Rollback()
-			break
-		}
-		cur++
-		total++
-
-		// Batch size is met. Commit.
-		if cur%commitBatchSize == 0 {
-			if err := tx.Commit(); err != nil {
-				tx.Rollback()
-				s.log.Printf("error committing to DB: %v", err)
-			} else {
-				s.im.incrementImportCount(cur)
-				s.log.Printf("imported %d", total)
-			}
-
-			cur = 0
-		}
+		s.im.incrementImportCount(1)
 	}
-
-	// Queue's closed and there's nothing left to commit.
-	if cur == 0 {
-		s.im.setStatus(StatusFinished)
-		s.log.Printf("imported finished")
-		if _, err := s.im.opt.UpdateListDateStmt.Exec(pq.Array(listIDs)); err != nil {
-			s.log.Printf("error updating lists date: %v", err)
-		}
-		s.im.sendNotif(StatusFinished)
-		return
-	}
-
-	// Queue's closed and there are records left to commit.
-	if err := tx.Commit(); err != nil {
-		tx.Rollback()
-		s.im.setStatus(StatusFailed)
-		s.log.Printf("error committing to DB: %v", err)
-		s.im.sendNotif(StatusFailed)
-		return
-	}
-
-	s.im.incrementImportCount(cur)
-	s.im.setStatus(StatusFinished)
-	s.log.Printf("imported finished")
-	if _, err := s.im.opt.UpdateListDateStmt.Exec(pq.Array(listIDs)); err != nil {
+	if _, err := s.im.opt.UpdateListDateStmt.Exec(pq.Array(s.opt.ListIDs)); err != nil {
 		s.log.Printf("error updating lists date: %v", err)
 	}
-
-	s.im.sendNotif(StatusFinished)
-}
-
-// Stop stops an active import session.
-func (s *Session) Stop() {
-	close(s.subQueue)
+	if s.loadErr != nil {
+		s.log.Printf("error reading CSV: %v", s.loadErr)
+		status = StatusFailed
+	}
+	s.im.sendNotif(status)
+	s.im.setStatus(status)
 }
 
 // ExtractZIP takes a ZIP file's path and extracts all .csv files in it to
 // a temporary directory, and returns the name of the temp directory and the
 // list of extracted .csv files.
 func (s *Session) ExtractZIP(srcPath string, maxCSVs int) (string, []string, error) {
-	if s.im.isDone() {
+	if !activeImport(s.im.getStatus()) {
 		return "", nil, ErrIsImporting
 	}
 
@@ -453,24 +366,16 @@ func (s *Session) ExtractZIP(srcPath string, maxCSVs int) (string, []string, err
 }
 
 // LoadCSV loads a CSV file and validates and imports the subscriber entries in it.
-func (s *Session) LoadCSV(srcPath string, delim rune) error {
-	if s.im.isDone() {
-		return ErrIsImporting
-	}
-
-	// Default status is "failed" in case the function
-	// returns at one of the many possible errors.
-	failed := true
+func (s *Session) LoadCSV(srcPath string, delim rune) (err error) {
 	defer func() {
-		if failed {
-			s.im.setStatus(StatusFailed)
-		}
+		s.loadErr = err
+		close(s.subQueue)
 	}()
-
 	f, err := os.Open(srcPath)
 	if err != nil {
 		return err
 	}
+	defer f.Close()
 
 	// Count the total number of lines in the file. This doesn't distinguish
 	// between "blank" and non "blank" lines, and is only used to derive
@@ -518,9 +423,7 @@ func (s *Session) LoadCSV(srcPath string, delim rune) error {
 
 		// Check for the stop signal.
 		select {
-		case <-s.im.stop:
-			failed = false
-			close(s.subQueue)
+		case <-s.stop:
 			s.log.Println("stop request received")
 			return nil
 		default:
@@ -582,26 +485,21 @@ func (s *Session) LoadCSV(srcPath string, delim rune) error {
 		s.subQueue <- sub
 	}
 
-	close(s.subQueue)
-	failed = false
-
 	return nil
 }
 
 // Stop sends a signal to stop the existing import.
 func (im *Importer) Stop() {
-	if im.getStatus() != StatusImporting {
-		im.Lock()
-		im.status = Status{Status: StatusNone}
-		im.Unlock()
-
+	im.Lock()
+	defer im.Unlock()
+	switch im.status.Status {
+	case StatusImporting:
+		im.stop <- true
+		im.status.Status = StatusStopping
+	case StatusStopping:
 		return
-	}
-
-	select {
-	case im.stop <- true:
-		im.setStatus(StatusStopping)
 	default:
+		im.status = Status{Status: StatusNone}
 	}
 }
 

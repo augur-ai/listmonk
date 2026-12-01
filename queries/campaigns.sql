@@ -1,4 +1,3 @@
--- campaigns
 -- name: create-campaign
 -- This creates the campaign and inserts campaign_lists relationships.
 WITH tpl AS (
@@ -173,71 +172,16 @@ SELECT EXISTS (
 );
 
 -- name: next-campaigns
--- Retreives campaigns that are running (or scheduled and the time's up) and need
--- to be processed. It updates the to_send count and max_subscriber_id of the campaign,
--- that is, the total number of subscribers to be processed across all lists of a campaign.
--- Thus, it has a sideaffect.
--- In addition, it finds the max_subscriber_id, the upper limit across all lists of
--- a campaign. This is used to fetch and slice subscribers for the campaign in next-campaign-subscribers.
 WITH camps AS (
-    -- Get all running campaigns and their template bodies (if the template's deleted, the default template body instead)
     SELECT campaigns.*, COALESCE(templates.body, (SELECT body FROM templates WHERE is_default = true LIMIT 1), '') AS template_body
-    FROM campaigns
-    LEFT JOIN templates ON (templates.id = campaigns.template_id)
-    WHERE (status='running' OR (status='scheduled' AND NOW() >= campaigns.send_at))
-    AND NOT(campaigns.id = ANY($1::INT[]))
-),
-campLists AS (
-    -- Get the list_ids and their optin statuses for the campaigns found in the previous step.
-    SELECT lists.id AS list_id, campaign_id, optin FROM lists
-    INNER JOIN campaign_lists ON (campaign_lists.list_id = lists.id)
-    WHERE campaign_lists.campaign_id = ANY(SELECT id FROM camps)
-),
-campMedia AS (
-    -- Get the list_ids and their optin statuses for the campaigns found in the previous step.
-    SELECT campaign_id, ARRAY_AGG(campaign_media.media_id)::INT[] AS media_id FROM campaign_media
-    WHERE campaign_id = ANY(SELECT id FROM camps) AND media_id IS NOT NULL
-    GROUP BY campaign_id
-),
-counts AS (
-    SELECT camps.id AS campaign_id, COUNT(DISTINCT sl.subscriber_id) AS to_send, COALESCE(MAX(sl.subscriber_id), 0) AS max_subscriber_id
-    FROM camps
-    JOIN campLists cl ON cl.campaign_id = camps.id
-    JOIN subscriber_lists sl ON sl.list_id = cl.list_id
-        AND (
-            CASE
-                WHEN camps.type = 'optin' THEN sl.status = 'unconfirmed' AND cl.optin = 'double'
-                WHEN cl.optin = 'double' THEN sl.status = 'confirmed'
-                ELSE sl.status != 'unsubscribed'
-            END
-        )
-    JOIN subscribers s ON (s.id = sl.subscriber_id AND s.status != 'blocklisted')
-    -- Skip subscribers who are on any of the campaign's excluded lists.
-    WHERE NOT EXISTS (
-        SELECT 1 FROM subscriber_lists ex
-        WHERE ex.subscriber_id = sl.subscriber_id
-            AND ex.list_id = ANY(camps.exclude_list_ids)
-            AND ex.status != 'unsubscribed'
-    )
-    GROUP BY camps.id
-),
-updateCounts AS (
-    WITH uc (campaign_id, sent_count) AS (SELECT * FROM unnest($1::INT[], $2::INT[]))
-    UPDATE campaigns
-    SET sent = sent + uc.sent_count
-    FROM uc WHERE campaigns.id = uc.campaign_id
-),
-u AS (
-    -- For each campaign, update the to_send count and set the max_subscriber_id.
-    UPDATE campaigns AS ca
-    SET to_send = co.to_send,
-        status = (CASE WHEN status != 'running' THEN 'running' ELSE status END),
-        max_subscriber_id = co.max_subscriber_id,
-        started_at=(CASE WHEN ca.started_at IS NULL THEN NOW() ELSE ca.started_at END)
-    FROM (SELECT * FROM counts) co
-    WHERE ca.id = co.campaign_id
+    FROM campaigns LEFT JOIN templates ON templates.id = campaigns.template_id
+    WHERE (status = 'running' OR (status = 'scheduled' AND NOW() >= send_at))
+      AND NOT (campaigns.id = ANY($1::int[]))
+), camp_media AS (
+    SELECT campaign_id, ARRAY_AGG(media_id)::int[] AS media_id FROM campaign_media
+    WHERE campaign_id IN (SELECT id FROM camps) AND media_id IS NOT NULL GROUP BY campaign_id
 )
-SELECT camps.*, campMedia.media_id FROM camps LEFT JOIN campMedia ON (campMedia.campaign_id = camps.id);
+SELECT camps.*, camp_media.media_id FROM camps LEFT JOIN camp_media ON camp_media.campaign_id = camps.id;
 
 -- name: get-campaign-analytics-unique-counts
 WITH intval AS (
@@ -288,13 +232,9 @@ SELECT campaign_views.campaign_id,
        COALESCE(campaigns.uuid::TEXT, '') AS campaign_uuid,
        COALESCE(campaigns.name, '') AS campaign_name,
        COALESCE(campaign_views.subscriber_id, 0) AS subscriber_id,
-       COALESCE(subscribers.uuid::TEXT, '') AS subscriber_uuid,
-       COALESCE(subscribers.email, '') AS email,
-       COALESCE(subscribers.name, '') AS subscriber_name,
        campaign_views.created_at
     FROM campaign_views
     LEFT JOIN campaigns ON (campaigns.id = campaign_views.campaign_id)
-    LEFT JOIN subscribers ON (subscribers.id = campaign_views.subscriber_id)
     WHERE campaign_views.created_at >= $1
     ORDER BY campaign_views.id ASC LIMIT $2 OFFSET $3;
 
@@ -303,103 +243,22 @@ SELECT link_clicks.campaign_id,
        COALESCE(campaigns.uuid::TEXT, '') AS campaign_uuid,
        COALESCE(campaigns.name, '') AS campaign_name,
        COALESCE(link_clicks.subscriber_id, 0) AS subscriber_id,
-       COALESCE(subscribers.uuid::TEXT, '') AS subscriber_uuid,
-       COALESCE(subscribers.email, '') AS email,
-       COALESCE(subscribers.name, '') AS subscriber_name,
        links.url, link_clicks.created_at
     FROM link_clicks
     LEFT JOIN campaigns ON (campaigns.id = link_clicks.campaign_id)
     LEFT JOIN links ON (links.id = link_clicks.link_id)
-    LEFT JOIN subscribers ON (subscribers.id = link_clicks.subscriber_id)
     WHERE link_clicks.created_at >= $1
     ORDER BY link_clicks.id ASC LIMIT $2 OFFSET $3;
 
 -- name: get-running-campaign
--- Returns the metadata for a running campaign that is required by next-campaign-subscribers to retrieve
--- a batch of campaign subscribers for processing.
-SELECT campaigns.id AS campaign_id, campaigns.type as campaign_type, last_subscriber_id, max_subscriber_id,
-    campaigns.exclude_list_ids, lists.id AS list_id
-    FROM campaigns
-    JOIN campaign_lists ON (campaign_lists.campaign_id = campaigns.id)
-    JOIN lists ON (lists.id = campaign_lists.list_id)
-    WHERE campaigns.id = $1 AND campaigns.status='running';
-
--- name: next-campaign-subscribers
--- Returns a batch of subscribers in a given campaign starting from the last checkpoint
--- (last_subscriber_id). Every fetch updates the checkpoint and the sent count, which means
--- every fetch returns a new batch of subscribers until all rows are exhausted.
---
--- In previous versions, get-running-campaign + this was a single query spread across multiple
--- CTEs, but despite numerous permutations and combinations, Postgres query planner simply would not use
--- the right indexes on subscriber_lists when the JOIN or ids were referenced dynamically from campLists
--- (be it a CTE or various kinds of joins). However, statically providing the list IDs to JOIN on ($5::INT[])
--- the query planner works as expected. The difference is staggering. ~15 seconds on a subscribers table with 15m
--- rows and a subscriber_lists table with 70 million rows when fetching subscribers for a campaign with a single list,
--- vs. a few million seconds using this current approach.
-WITH campLists AS (
-    SELECT lists.id AS list_id, optin FROM lists
-    LEFT JOIN campaign_lists ON campaign_lists.list_id = lists.id
-    WHERE campaign_lists.campaign_id = $1
-),
-subs AS (
-    SELECT s.*
-    FROM (
-        SELECT DISTINCT s.id
-        FROM subscriber_lists sl
-        JOIN campLists ON sl.list_id = campLists.list_id
-        JOIN subscribers s ON s.id = sl.subscriber_id
-        WHERE
-            sl.list_id = ANY($5::INT[])
-            -- last_subscriber_id
-            AND s.id > $3
-             -- max_subscriber_id
-            AND s.id <= $4
-             -- Subscriber should not be blacklisted.
-            AND s.status != 'blocklisted'
-            -- Skip subscribers who are on any of the campaign's excluded lists.
-            AND NOT EXISTS (
-                SELECT 1 FROM subscriber_lists ex
-                WHERE ex.subscriber_id = s.id
-                    AND ex.list_id = ANY($7::INT[])
-                    AND ex.status != 'unsubscribed'
-            )
-            AND (
-                -- If it's an optin campaign and the list is double-optin, only pick unconfirmed subscribers.
-                ($2 = 'optin' AND sl.status = 'unconfirmed' AND campLists.optin = 'double')
-                OR (
-                    -- It is a regular campaign.
-                    $2 != 'optin' AND (
-                        -- It is a double optin list. Only pick confirmed subscribers.
-                        (campLists.optin = 'double' AND sl.status = 'confirmed') OR
-
-                        -- It is a single optin list. Pick all non-unsubscribed subscribers.
-                        (campLists.optin != 'double' AND sl.status != 'unsubscribed')
-                    )
-                )
-            )
-        ORDER BY s.id LIMIT $6
-    ) subIDs JOIN subscribers s ON (s.id = subIDs.id) ORDER BY s.id
-),
-u AS (
-    UPDATE campaigns
-    SET last_subscriber_id = (SELECT MAX(id) FROM subs), updated_at = NOW()
-    WHERE (SELECT COUNT(id) FROM subs) > 0 AND id=$1
-)
-SELECT * FROM subs;
+SELECT type AS campaign_type, last_subscriber_id, max_subscriber_id, exclude_list_ids
+FROM campaigns WHERE id = $1 AND status = 'running';
 
 -- name: delete-campaign-views
 DELETE FROM campaign_views WHERE created_at < $1;
 
 -- name: delete-campaign-link-clicks
 DELETE FROM link_clicks WHERE created_at < $1;
-
--- name: get-one-campaign-subscriber
-SELECT * FROM subscribers
-LEFT JOIN subscriber_lists ON (subscribers.id = subscriber_lists.subscriber_id AND subscriber_lists.status != 'unsubscribed')
-WHERE subscriber_lists.list_id=ANY(
-    SELECT list_id FROM campaign_lists where campaign_id=$1 AND list_id IS NOT NULL
-)
-ORDER BY RANDOM() LIMIT 1;
 
 -- name: update-campaign
 WITH camp AS (
@@ -496,11 +355,23 @@ AND (
 );
 
 -- name: register-campaign-view
-WITH view AS (
-    SELECT campaigns.id as campaign_id, subscribers.id AS subscriber_id FROM campaigns
-    LEFT JOIN subscribers ON (CASE WHEN $2::TEXT != '' THEN subscribers.uuid = $2::UUID ELSE FALSE END)
-    WHERE campaigns.uuid = $1
-)
 INSERT INTO campaign_views (campaign_id, subscriber_id)
-    VALUES((SELECT campaign_id FROM view), (SELECT subscriber_id FROM view));
+VALUES ((SELECT id FROM campaigns WHERE uuid = $1), $2);
 
+-- name: get-campaign-audience-lists
+SELECT lists.id AS list_id, lists.optin
+FROM campaign_lists JOIN lists ON lists.id = campaign_lists.list_id
+WHERE campaign_lists.campaign_id = $1;
+
+-- name: start-campaign-audience
+UPDATE campaigns SET to_send = $2, max_subscriber_id = $3, status = 'running',
+    started_at = COALESCE(started_at, NOW())
+WHERE id = $1 AND (status = 'running' OR (status = 'scheduled' AND send_at <= NOW()));
+
+-- name: record-campaign-progress
+UPDATE campaigns SET sent = sent + progress.sent_count
+FROM unnest($1::int[], $2::int[]) AS progress(id, sent_count) WHERE campaigns.id = progress.id;
+
+-- name: advance-campaign-checkpoint
+UPDATE campaigns SET last_subscriber_id = $3, updated_at = NOW()
+WHERE id = $1 AND status = 'running' AND last_subscriber_id = $2;

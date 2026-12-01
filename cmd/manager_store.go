@@ -1,70 +1,145 @@
 package main
 
 import (
+	"context"
+	"database/sql"
+	"errors"
+
 	"github.com/gofrs/uuid/v5"
+	"github.com/jmoiron/sqlx"
 	"github.com/knadh/listmonk/internal/core"
 	"github.com/knadh/listmonk/internal/manager"
 	"github.com/knadh/listmonk/internal/media"
+	"github.com/knadh/listmonk/internal/substore"
 	"github.com/knadh/listmonk/models"
 	"github.com/lib/pq"
 )
 
-// store implements DataSource over the primary
-// database.
+// store implements DataSource using Postgres campaigns and MongoDB recipients.
 type store struct {
-	queries *models.Queries
-	core    *core.Core
-	media   media.Store
+	db          *sqlx.DB
+	subscribers *substore.Store
+	queries     *models.Queries
+	core        *core.Core
+	media       media.Store
 }
 
 type runningCamp struct {
-	CampaignID       int    `db:"campaign_id"`
-	CampaignType     string `db:"campaign_type"`
-	LastSubscriberID int    `db:"last_subscriber_id"`
+	CampaignType     string        `db:"campaign_type"`
+	LastSubscriberID int           `db:"last_subscriber_id"`
 	MaxSubscriberID  int           `db:"max_subscriber_id"`
 	ExcludeListIDs   pq.Int64Array `db:"exclude_list_ids"`
-	ListID           int           `db:"list_id"`
 }
 
-func newManagerStore(q *models.Queries, c *core.Core, m media.Store) *store {
+func newManagerStore(db *sqlx.DB, subscribers *substore.Store, q *models.Queries, c *core.Core, m media.Store) *store {
 	return &store{
+		db: db, subscribers: subscribers,
 		queries: q,
 		core:    c,
 		media:   m,
 	}
 }
 
-// NextCampaigns retrieves active campaigns ready to be processed excluding
-// campaigns that are also being processed. Additionally, it takes a map of campaignID:sentCount
-// of campaigns that are being processed and updates them in the DB.
+// NextCampaigns resolves each due audience in MongoDB before claiming it in Postgres.
 func (s *store) NextCampaigns(currentIDs []int64, sentCounts []int64) ([]*models.Campaign, error) {
-	var out []*models.Campaign
-	err := s.queries.NextCampaigns.Select(&out, pq.Int64Array(currentIDs), pq.Int64Array(sentCounts))
-	return out, err
-}
-
-// NextSubscribers retrieves a subset of subscribers of a given campaign.
-// Since batches are processed sequentially, the retrieval is ordered by ID,
-// and every batch takes the last ID of the last batch and fetches the next
-// batch above that.
-func (s *store) NextSubscribers(campID, limit int) ([]models.Subscriber, error) {
-	var camps []runningCamp
-	if err := s.queries.GetRunningCampaign.Select(&camps, campID); err != nil {
+	var due []*models.Campaign
+	if err := s.queries.NextCampaigns.Select(&due, pq.Int64Array(append([]int64{}, currentIDs...))); err != nil {
 		return nil, err
 	}
-
-	var listIDs []int
-	for _, c := range camps {
-		listIDs = append(listIDs, c.ListID)
+	type plan struct {
+		camp         *models.Campaign
+		count, maxID int
+	}
+	plans := make([]plan, 0, len(due))
+	for _, c := range due {
+		audience, err := s.campaignAudience(c.ID, c.Type, c.ExcludeListIDs)
+		if err != nil {
+			return nil, err
+		}
+		count, maxID, err := s.subscribers.AudienceSize(context.Background(), audience)
+		if err != nil {
+			return nil, err
+		}
+		plans = append(plans, plan{c, count, maxID})
 	}
 
-	if len(listIDs) == 0 {
-		return nil, nil
+	tx, err := s.db.Beginx()
+	if err != nil {
+		return nil, err
 	}
+	defer tx.Rollback()
+	if len(currentIDs) > 0 {
+		if _, err := tx.Stmtx(s.queries.RecordCampaignProgress).Exec(pq.Int64Array(currentIDs), pq.Int64Array(sentCounts)); err != nil {
+			return nil, err
+		}
+	}
+	var out []*models.Campaign
+	for _, plan := range plans {
+		res, err := tx.Stmtx(s.queries.StartCampaignAudience).Exec(plan.camp.ID, plan.count, plan.maxID)
+		if err != nil {
+			return nil, err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return nil, err
+		} else if n > 0 {
+			plan.camp.ToSend, plan.camp.Status = plan.count, models.CampaignStatusRunning
+			out = append(out, plan.camp)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
 
-	var out []models.Subscriber
-	err := s.queries.NextCampaignSubscribers.Select(&out, camps[0].CampaignID, camps[0].CampaignType, camps[0].LastSubscriberID, camps[0].MaxSubscriberID, pq.Array(listIDs), limit, camps[0].ExcludeListIDs)
-	return out, err
+func (s *store) campaignAudience(id int, typ string, excluded pq.Int64Array) (substore.Audience, error) {
+	var lists []struct {
+		ID    int `db:"list_id"`
+		Optin string
+	}
+	if err := s.queries.GetCampaignAudienceLists.Select(&lists, id); err != nil {
+		return substore.Audience{}, err
+	}
+	a := substore.Audience{Optin: typ == models.CampaignTypeOptin}
+	for _, l := range lists {
+		if l.Optin == models.ListOptinDouble {
+			a.Double = append(a.Double, l.ID)
+		} else {
+			a.Single = append(a.Single, l.ID)
+		}
+	}
+	for _, id := range excluded {
+		a.Excluded = append(a.Excluded, int(id))
+	}
+	return a, nil
+}
+
+// NextSubscribers fetches a batch ordered by public subscriber ID and records
+// its checkpoint in Postgres, where delivery bookkeeping remains.
+func (s *store) NextSubscribers(campID, limit int) ([]models.Subscriber, error) {
+	var camp runningCamp
+	if err := s.queries.GetRunningCampaign.Get(&camp, campID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	audience, err := s.campaignAudience(campID, camp.CampaignType, camp.ExcludeListIDs)
+	if err != nil {
+		return nil, err
+	}
+	out, err := s.subscribers.AudienceBatch(context.Background(), audience, camp.LastSubscriberID, camp.MaxSubscriberID, limit)
+	if err != nil || len(out) == 0 {
+		return nil, err
+	}
+	res, err := s.queries.AdvanceCampaignCheckpoint.Exec(campID, camp.LastSubscriberID, out[len(out)-1].ID)
+	if err != nil {
+		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return nil, err
+	}
+	return out, nil
 }
 
 // GetCampaign fetches a campaign from the database.
@@ -146,32 +221,15 @@ func (s *store) CreateLink(url string) (string, error) {
 	return out, nil
 }
 
-// RecordBounce records a bounce event and returns the bounce count.
+// RecordBounce records a bounce event.
 func (s *store) RecordBounce(b models.Bounce) (int64, int, error) {
-	var res = struct {
-		SubscriberID int64 `db:"subscriber_id"`
-		Num          int   `db:"num"`
-	}{}
-
-	err := s.queries.UpdateCampaignStatus.Select(&res,
-		b.SubscriberUUID,
-		b.Email,
-		b.CampaignUUID,
-		b.Type,
-		b.Source,
-		b.Meta)
-
-	return res.SubscriberID, res.Num, err
+	return s.core.RecordDeliveryBounce(b)
 }
 
-// BlocklistSubscriber blocklists a subscriber permanently.
 func (s *store) BlocklistSubscriber(id int64) error {
-	_, err := s.queries.BlocklistSubscribers.Exec(pq.Int64Array{id})
-	return err
+	return s.core.BlocklistSubscribers([]int{int(id)})
 }
 
-// DeleteSubscriber deletes a subscriber from the DB.
 func (s *store) DeleteSubscriber(id int64) error {
-	_, err := s.queries.DeleteSubscribers.Exec(pq.Int64Array{id})
-	return err
+	return s.core.DeleteSubscribers([]int{int(id)}, nil)
 }

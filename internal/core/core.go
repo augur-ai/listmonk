@@ -14,6 +14,7 @@ import (
 
 	"github.com/jmoiron/sqlx"
 	"github.com/knadh/listmonk/internal/i18n"
+	"github.com/knadh/listmonk/internal/substore"
 	"github.com/knadh/listmonk/models"
 	"github.com/labstack/echo/v4"
 	"github.com/lib/pq"
@@ -24,8 +25,6 @@ const (
 	SortDesc = "desc"
 
 	matDashboardCharts = "mat_dashboard_charts"
-	matDashboardCounts = "mat_dashboard_counts"
-	matListSubStats    = "mat_list_subscriber_stats"
 )
 
 // Core represents the listmonk core with all shared, global functions.
@@ -35,6 +34,7 @@ type Core struct {
 	consts Constants
 	i18n   *i18n.I18n
 	db     *sqlx.DB
+	subs   *substore.Store
 	q      *models.Queries
 	log    *log.Logger
 }
@@ -56,11 +56,12 @@ type Hooks struct {
 
 // Opt contains the controllers required to start the core.
 type Opt struct {
-	Constants Constants
-	I18n      *i18n.I18n
-	DB        *sqlx.DB
-	Queries   *models.Queries
-	Log       *log.Logger
+	Constants   Constants
+	I18n        *i18n.I18n
+	DB          *sqlx.DB
+	Subscribers *substore.Store
+	Queries     *models.Queries
+	Log         *log.Logger
 }
 
 var (
@@ -82,6 +83,7 @@ func New(o *Opt, h *Hooks) *Core {
 		consts: o.Constants,
 		i18n:   o.I18n,
 		db:     o.DB,
+		subs:   o.Subscribers,
 		q:      o.Queries,
 		log:    o.Log,
 	}
@@ -89,10 +91,7 @@ func New(o *Opt, h *Hooks) *Core {
 
 // RefreshMatViews refreshes all materialized views.
 func (c *Core) RefreshMatViews(concurrent bool) error {
-	for _, v := range []string{matDashboardCharts, matDashboardCounts, matListSubStats} {
-		_ = c.RefreshMatView(v, true)
-	}
-	return nil
+	return c.RefreshMatView(matDashboardCharts, concurrent)
 }
 
 // RefreshMatView refreshes a Postgres materialized view.
@@ -186,21 +185,6 @@ func normalizeTags(tags []string) []string {
 		}
 	}
 	return out
-}
-
-// sanitizeSQLExp does basic sanitisation on arbitrary
-// SQL query expressions coming from the frontend.
-func sanitizeSQLExp(q string) string {
-	if len(q) == 0 {
-		return ""
-	}
-	q = strings.TrimSpace(q)
-
-	// Remove semicolon suffix.
-	if q[len(q)-1] == ';' {
-		q = q[:len(q)-1]
-	}
-	return q
 }
 
 // strHasLen checks if the given string has a length within min-max.

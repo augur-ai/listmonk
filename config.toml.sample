@@ -22,3 +22,10 @@ max_lifetime = "300s"
 
 # Optional space separated Postgres DSN params. eg: "application_name=listmonk gssencmode=disable"
 params = ""
+
+[mongo]
+# Subscriber storage requires a replica set for transactions.
+uri = "mongodb://localhost:27017/?replicaSet=rs0"
+database = "listmonk"
+# Stop the previous app before running the one-time Postgres copy.
+migrate_on_start = false

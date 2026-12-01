@@ -169,6 +169,7 @@ func initFlags(ko *koanf.Koanf) {
 		"path to one or more config files (will be merged in order)")
 	f.Bool("install", false, "setup database (first time)")
 	f.Bool("idempotent", false, "make --install run only if the database isn't already setup")
+	f.Bool("migrate-subscribers", false, "copy subscribers and memberships from Postgres to MongoDB and exit")
 	f.Bool("upgrade", false, "upgrade database to the current version")
 	f.Bool("version", false, "show current version of the build")
 	f.Bool("new-config", false, "generate sample config file (at path given in --config)")
@@ -564,16 +565,17 @@ func initI18n(lang string, fs stuffbin.FileSystem) *i18n.I18n {
 }
 
 // initCore initializes the CRUD DB core .
-func initCore(fnNotify func(sub models.Subscriber, listIDs []int) (int, error), queries *models.Queries, db *sqlx.DB, i *i18n.I18n, ko *koanf.Koanf) *core.Core {
+func initCore(hooks *core.Hooks, queries *models.Queries, db *sqlx.DB, i *i18n.I18n, ko *koanf.Koanf) *core.Core {
 	opt := &core.Opt{
 		Constants: core.Constants{
 			SendOptinConfirmation: ko.Bool("app.send_optin_confirmation"),
 			CacheSlowQueries:      ko.Bool("app.cache_slow_queries"),
 		},
-		Queries: queries,
-		DB:      db,
-		I18n:    i,
-		Log:     lo,
+		Queries:     queries,
+		Subscribers: subscribers,
+		DB:          db,
+		I18n:        i,
+		Log:         lo,
 	}
 
 	// Load bounce config.
@@ -582,9 +584,7 @@ func initCore(fnNotify func(sub models.Subscriber, listIDs []int) (int, error), 
 	}
 
 	// Initialize the CRUD core.
-	return core.New(opt, &core.Hooks{
-		SendOptinConfirmation: fnNotify,
-	})
+	return core.New(opt, hooks)
 }
 
 // initCampaignManager initializes the campaign manager.
@@ -614,7 +614,7 @@ func initCampaignManager(msgrs []manager.Messenger, q *models.Queries, u *UrlCon
 		SlidingWindowRate:     ko.Int("app.message_sliding_window_rate"),
 		ScanInterval:          time.Second * 5,
 		ScanCampaigns:         !ko.Bool("passive"),
-	}, newManagerStore(q, co, md), i, lo)
+	}, newManagerStore(db, subscribers, q, co, md), i, lo)
 
 	// Attach all messengers to the campaign manager.
 	for _, m := range msgrs {
@@ -642,26 +642,20 @@ func initTxTemplates(m *manager.Manager, co *core.Core) {
 }
 
 // initImporter initializes the bulk subscriber importer.
-func initImporter(q *models.Queries, db *sqlx.DB, core *core.Core, i *i18n.I18n, ko *koanf.Koanf) *subimporter.Importer {
+func initImporter(q *models.Queries, co *core.Core, i *i18n.I18n, ko *koanf.Koanf) *subimporter.Importer {
 	return subimporter.New(
 		subimporter.Options{
-			DomainBlocklist:    ko.Strings("privacy.domain_blocklist"),
-			DomainAllowlist:    ko.Strings("privacy.domain_allowlist"),
-			UpsertStmt:         q.UpsertSubscriber.Stmt,
-			BlocklistStmt:      q.UpsertBlocklistSubscriber.Stmt,
+			DomainBlocklist: ko.Strings("privacy.domain_blocklist"),
+			DomainAllowlist: ko.Strings("privacy.domain_allowlist"),
+			Save: func(sub models.Subscriber, opt subimporter.SessionOpt) error {
+				return importSubscriber(co, sub, opt)
+			},
 			UpdateListDateStmt: q.UpdateListsDate.Stmt,
 
-			// Hook for triggering admin notifications and refreshing stats materialized
-			// views after a successful import.
 			PostCB: func(subject string, data any) error {
-				// Refresh cached subscriber counts and stats.
-				core.RefreshMatViews(true)
-
-				// Send admin notification.
-				notifs.NotifySystem(subject, notifs.TplImport, data, nil)
-				return nil
+				return notifs.NotifySystem(subject, notifs.TplImport, data, nil)
 			},
-		}, db.DB, i)
+		}, i)
 }
 
 // initSMTPMessenger initializes the combined and individual SMTP messengers.
@@ -819,7 +813,7 @@ func initNotifs(fs stuffbin.FileSystem, i *i18n.I18n, em *email.Emailer, u *UrlC
 
 // initBounceManager initializes the bounce manager that scans mailboxes and listens to webhooks
 // for incoming bounce events.
-func initBounceManager(cb func(models.Bounce) error, stmt *sqlx.Stmt, lo *log.Logger, ko *koanf.Koanf) *bounce.Manager {
+func initBounceManager(cb func(models.Bounce) error, lo *log.Logger, ko *koanf.Koanf) *bounce.Manager {
 	opt := bounce.Opt{
 		WebhooksEnabled:         ko.Bool("bounce.webhooks_enabled"),
 		SESEnabled:              ko.Bool("bounce.ses_enabled"),
@@ -872,7 +866,7 @@ func initBounceManager(cb func(models.Bounce) error, stmt *sqlx.Stmt, lo *log.Lo
 	}
 
 	// Initialize the bounce manager.
-	b, err := bounce.New(opt, &bounce.Queries{RecordQuery: stmt}, lo)
+	b, err := bounce.New(opt, lo)
 	if err != nil {
 		lo.Fatalf("error initializing bounce manager: %v", err)
 	}
@@ -999,6 +993,11 @@ func initCaptcha() *captcha.Captcha {
 // initCron initializes cron jobs for slow query cache refresh and database vacuum.
 func initCron(co *core.Core, db *sqlx.DB) {
 	c := cron.New(cron.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+
+	co.RetrySubscriberCleanup()
+	if _, err := c.Add("*/1 * * * *", co.RetrySubscriberCleanup); err != nil {
+		lo.Fatalf("initializing subscriber cleanup cron: %v", err)
+	}
 
 	// Slow query cache cron job.
 	if ko.Bool("app.cache_slow_queries") {

@@ -26,6 +26,7 @@ import (
 	"github.com/knadh/listmonk/internal/media"
 	"github.com/knadh/listmonk/internal/messenger/email"
 	"github.com/knadh/listmonk/internal/subimporter"
+	"github.com/knadh/listmonk/internal/substore"
 	"github.com/knadh/listmonk/models"
 	"github.com/knadh/paginator"
 	"github.com/knadh/stuffbin"
@@ -77,10 +78,11 @@ var (
 	bufLog   = buflog.New(5000)
 	lo       = log.New(io.MultiWriter(os.Stdout, bufLog, evStream.ErrWriter()), "", log.Ldate|log.Ltime|log.Lmicroseconds|log.Lshortfile)
 
-	ko      = koanf.New(".")
-	fs      stuffbin.FileSystem
-	db      *sqlx.DB
-	queries *models.Queries
+	ko          = koanf.New(".")
+	fs          stuffbin.FileSystem
+	db          *sqlx.DB
+	queries     *models.Queries
+	subscribers *substore.Store
 
 	// Compile-time variables.
 	buildString   string
@@ -178,6 +180,16 @@ func init() {
 		checkUpgrade(db)
 	}
 
+	subscribers = openSubscribers()
+	if err := subscribers.Cutover(context.Background(), db,
+		ko.Bool("migrate-subscribers") || ko.Bool("mongo.migrate_on_start")); err != nil {
+		lo.Fatalf("subscriber cutover: %v", err)
+	}
+	if ko.Bool("migrate-subscribers") {
+		lo.Println("subscriber cutover complete")
+		os.Exit(0)
+	}
+
 	// Read the SQL queries from the queries file.
 	qMap := readQueries(queryFilePath, fs)
 
@@ -204,22 +216,22 @@ func main() {
 		// Initialize the media store.
 		media = initMediaStore(ko)
 
-		fbOptinNotify = makeOptinNotifyHook(ko.Bool("privacy.unsubscribe_header"), urlCfg, queries, i18n)
+		hooks = &core.Hooks{}
 
 		// Crud core.
-		core = initCore(fbOptinNotify, queries, db, i18n, ko)
+		co = initCore(hooks, queries, db, i18n, ko)
 
 		// Initialize all messengers, SMTP and postback.
 		msgrs = append(initSMTPMessengers(), initPostbackMessengers(ko)...)
 
 		// Campaign manager.
-		mgr = initCampaignManager(msgrs, queries, urlCfg, core, media, i18n, ko)
+		mgr = initCampaignManager(msgrs, queries, urlCfg, co, media, i18n, ko)
 
 		// Bulk importer.
-		importer = initImporter(queries, db, core, i18n, ko)
+		importer = initImporter(queries, co, i18n, ko)
 
 		// Initialize the auth manager.
-		hasUsers, auth = initAuth(core, db.DB, ko)
+		hasUsers, auth = initAuth(co, db.DB, ko)
 
 		// Initialize the webhook/POP3 bounce processor.
 		bounce *bounce.Manager
@@ -229,10 +241,14 @@ func main() {
 		chReload = make(chan os.Signal, 1)
 	)
 
+	fbOptinNotify := makeOptinNotifyHook(ko.Bool("privacy.unsubscribe_header"), urlCfg, co, i18n)
+	hooks.SendOptinConfirmation = fbOptinNotify
+	defer subscribers.Close(context.Background())
+
 	// Initialize the bounce manager that processes bounces from webhooks and
 	// POP3 mailbox scanning.
 	if ko.Bool("bounce.enabled") {
-		bounce = initBounceManager(core.RecordBounce, queries.RecordBounce, lo, ko)
+		bounce = initBounceManager(co.RecordBounce, lo, ko)
 	}
 
 	// Assign the default `email` messenger to the app.
@@ -246,7 +262,7 @@ func main() {
 	initNotifs(fs, i18n, emailMsgr, urlCfg, ko)
 
 	// Initialize and cache tx templates in memory.
-	initTxTemplates(mgr, core)
+	initTxTemplates(mgr, co)
 
 	// Initialize the bounce manager that processes bounces from webhooks and
 	// POP3 mailbox scanning.
@@ -255,7 +271,7 @@ func main() {
 	}
 
 	// Start cronjobs.
-	initCron(core, db)
+	initCron(co, db)
 
 	// Start the campaign manager workers. The campaign batches (fetch from DB, push out
 	// messages) get processed at the specified interval.
@@ -269,7 +285,7 @@ func main() {
 		fs:         fs,
 		db:         db,
 		queries:    queries,
-		core:       core,
+		core:       co,
 		manager:    mgr,
 		messengers: msgrs,
 		emailMsgr:  emailMsgr,

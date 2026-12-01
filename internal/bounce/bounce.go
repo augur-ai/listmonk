@@ -5,7 +5,6 @@ import (
 	"log"
 	"time"
 
-	"github.com/jmoiron/sqlx"
 	"github.com/knadh/listmonk/internal/bounce/mailbox"
 	"github.com/knadh/listmonk/internal/bounce/webhooks"
 	"github.com/knadh/listmonk/models"
@@ -56,24 +55,16 @@ type Manager struct {
 	Postmark     *webhooks.Postmark
 	Forwardemail *webhooks.Forwardemail
 	Lettermint   *webhooks.Lettermint
-	queries      *Queries
 	opt          Opt
 	log          *log.Logger
 }
 
-// Queries contains the queries.
-type Queries struct {
-	DB          *sqlx.DB
-	RecordQuery *sqlx.Stmt
-}
-
-// New returns a new instance of the bounce manager.
-func New(opt Opt, q *Queries, lo *log.Logger) (*Manager, error) {
+// New creates a bounce manager.
+func New(opt Opt, lo *log.Logger) (*Manager, error) {
 	m := &Manager{
-		opt:     opt,
-		queries: q,
-		queue:   make(chan models.Bounce, 1000),
-		log:     lo,
+		opt:   opt,
+		queue: make(chan models.Bounce, 1000),
+		log:   lo,
 	}
 
 	// Is there a mailbox?

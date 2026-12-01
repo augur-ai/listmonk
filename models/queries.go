@@ -1,63 +1,28 @@
 package models
 
-import (
-	"context"
-	"database/sql"
-	"strings"
-
-	"github.com/jmoiron/sqlx"
-	"github.com/lib/pq"
-)
+import "github.com/jmoiron/sqlx"
 
 // Queries contains all prepared SQL queries.
 type Queries struct {
 	GetDashboardCharts *sqlx.Stmt `query:"get-dashboard-charts"`
 	GetDashboardCounts *sqlx.Stmt `query:"get-dashboard-counts"`
 
-	InsertSubscriber                *sqlx.Stmt `query:"insert-subscriber"`
-	UpsertSubscriber                *sqlx.Stmt `query:"upsert-subscriber"`
-	UpsertBlocklistSubscriber       *sqlx.Stmt `query:"upsert-blocklist-subscriber"`
-	GetSubscriber                   *sqlx.Stmt `query:"get-subscriber"`
-	HasSubscriberLists              *sqlx.Stmt `query:"has-subscriber-list"`
-	GetSubscribersByEmails          *sqlx.Stmt `query:"get-subscribers-by-emails"`
-	GetSubscriberLists              *sqlx.Stmt `query:"get-subscriber-lists"`
-	GetSubscriptions                *sqlx.Stmt `query:"get-subscriptions"`
-	GetSubscriberListsLazy          *sqlx.Stmt `query:"get-subscriber-lists-lazy"`
-	UpdateSubscriber                *sqlx.Stmt `query:"update-subscriber"`
-	UpdateSubscriberWithLists       *sqlx.Stmt `query:"update-subscriber-with-lists"`
-	BlocklistSubscribers            *sqlx.Stmt `query:"blocklist-subscribers"`
-	AddSubscribersToLists           *sqlx.Stmt `query:"add-subscribers-to-lists"`
-	DeleteSubscriptions             *sqlx.Stmt `query:"delete-subscriptions"`
-	DeleteUnconfirmedSubscriptions  *sqlx.Stmt `query:"delete-unconfirmed-subscriptions"`
-	ConfirmSubscriptionOptin        *sqlx.Stmt `query:"confirm-subscription-optin"`
-	UnsubscribeSubscribersFromLists *sqlx.Stmt `query:"unsubscribe-subscribers-from-lists"`
-	DeleteSubscribers               *sqlx.Stmt `query:"delete-subscribers"`
-	DeleteBlocklistedSubscribers    *sqlx.Stmt `query:"delete-blocklisted-subscribers"`
-	DeleteOrphanSubscribers         *sqlx.Stmt `query:"delete-orphan-subscribers"`
-	UnsubscribeByCampaign           *sqlx.Stmt `query:"unsubscribe-by-campaign"`
-	ExportSubscriberData            *sqlx.Stmt `query:"export-subscriber-data"`
-	GetSubscriberActivity           *sqlx.Stmt `query:"get-subscriber-activity"`
+	SubscriptionLists       *sqlx.Stmt `query:"subscription-lists"`
+	DoubleOptinLists        *sqlx.Stmt `query:"double-optin-lists"`
+	ListsForCampaignUUID    *sqlx.Stmt `query:"lists-for-campaign-uuid"`
+	ClearSubscriberHistory  *sqlx.Stmt `query:"clear-subscriber-history"`
+	ExportSubscriberHistory *sqlx.Stmt `query:"export-subscriber-history"`
+	GetSubscriberActivity   *sqlx.Stmt `query:"get-subscriber-activity"`
 
-	// Non-prepared arbitrary subscriber queries.
-	QuerySubscribers                       string     `query:"query-subscribers"`
-	QuerySubscribersCount                  string     `query:"query-subscribers-count"`
-	QuerySubscribersCountAll               *sqlx.Stmt `query:"query-subscribers-count-all"`
-	QuerySubscribersForExport              string     `query:"query-subscribers-for-export"`
-	QuerySubscribersTpl                    string     `query:"query-subscribers-template"`
-	DeleteSubscribersByQuery               string     `query:"delete-subscribers-by-query"`
-	AddSubscribersToListsByQuery           string     `query:"add-subscribers-to-lists-by-query"`
-	BlocklistSubscribersByQuery            string     `query:"blocklist-subscribers-by-query"`
-	DeleteSubscriptionsByQuery             string     `query:"delete-subscriptions-by-query"`
-	UnsubscribeSubscribersFromListsByQuery string     `query:"unsubscribe-subscribers-from-lists-by-query"`
-
-	CreateList      *sqlx.Stmt `query:"create-list"`
-	QueryLists      string     `query:"query-lists"`
-	GetLists        *sqlx.Stmt `query:"get-lists"`
-	GetListsByOptin *sqlx.Stmt `query:"get-lists-by-optin"`
-	GetListTypes    *sqlx.Stmt `query:"get-list-types"`
-	UpdateList      *sqlx.Stmt `query:"update-list"`
-	UpdateListsDate *sqlx.Stmt `query:"update-lists-date"`
-	DeleteLists     *sqlx.Stmt `query:"delete-lists"`
+	CreateList                   *sqlx.Stmt `query:"create-list"`
+	QueryLists                   string     `query:"query-lists"`
+	GetLists                     *sqlx.Stmt `query:"get-lists"`
+	GetListsByOptin              *sqlx.Stmt `query:"get-lists-by-optin"`
+	GetListTypes                 *sqlx.Stmt `query:"get-list-types"`
+	UpdateList                   *sqlx.Stmt `query:"update-list"`
+	UpdateListsDate              *sqlx.Stmt `query:"update-lists-date"`
+	DeleteLists                  *sqlx.Stmt `query:"delete-lists"`
+	PendingListMembershipCleanup *sqlx.Stmt `query:"pending-list-membership-cleanup"`
 
 	CreateCampaign        *sqlx.Stmt `query:"create-campaign"`
 	QueryCampaigns        string     `query:"query-campaigns"`
@@ -80,17 +45,19 @@ type Queries struct {
 	ExportCampaignViews        *sqlx.Stmt `query:"export-campaign-views"`
 	ExportCampaignLinkClicks   *sqlx.Stmt `query:"export-campaign-link-clicks"`
 
-	NextCampaigns            *sqlx.Stmt `query:"next-campaigns"`
-	GetRunningCampaign       *sqlx.Stmt `query:"get-running-campaign"`
-	NextCampaignSubscribers  *sqlx.Stmt `query:"next-campaign-subscribers"`
-	GetOneCampaignSubscriber *sqlx.Stmt `query:"get-one-campaign-subscriber"`
-	UpdateCampaign           *sqlx.Stmt `query:"update-campaign"`
-	UpdateCampaignStatus     *sqlx.Stmt `query:"update-campaign-status"`
-	UpdateCampaignCounts     *sqlx.Stmt `query:"update-campaign-counts"`
-	UpdateCampaignArchive    *sqlx.Stmt `query:"update-campaign-archive"`
-	RegisterCampaignView     *sqlx.Stmt `query:"register-campaign-view"`
-	DeleteCampaign           *sqlx.Stmt `query:"delete-campaign"`
-	DeleteCampaigns          *sqlx.Stmt `query:"delete-campaigns"`
+	NextCampaigns             *sqlx.Stmt `query:"next-campaigns"`
+	GetRunningCampaign        *sqlx.Stmt `query:"get-running-campaign"`
+	GetCampaignAudienceLists  *sqlx.Stmt `query:"get-campaign-audience-lists"`
+	StartCampaignAudience     *sqlx.Stmt `query:"start-campaign-audience"`
+	RecordCampaignProgress    *sqlx.Stmt `query:"record-campaign-progress"`
+	AdvanceCampaignCheckpoint *sqlx.Stmt `query:"advance-campaign-checkpoint"`
+	UpdateCampaign            *sqlx.Stmt `query:"update-campaign"`
+	UpdateCampaignStatus      *sqlx.Stmt `query:"update-campaign-status"`
+	UpdateCampaignCounts      *sqlx.Stmt `query:"update-campaign-counts"`
+	UpdateCampaignArchive     *sqlx.Stmt `query:"update-campaign-archive"`
+	RegisterCampaignView      *sqlx.Stmt `query:"register-campaign-view"`
+	DeleteCampaign            *sqlx.Stmt `query:"delete-campaign"`
+	DeleteCampaigns           *sqlx.Stmt `query:"delete-campaigns"`
 
 	InsertMedia *sqlx.Stmt `query:"insert-media"`
 	GetMedia    *sqlx.Stmt `query:"get-media"`
@@ -112,12 +79,12 @@ type Queries struct {
 	UpdateSettingsByKey *sqlx.Stmt `query:"update-settings-by-key"`
 
 	// GetStats *sqlx.Stmt `query:"get-stats"`
-	RecordBounce                *sqlx.Stmt `query:"record-bounce"`
-	QueryBounces                string     `query:"query-bounces"`
-	BlocklistBouncedSubscribers *sqlx.Stmt `query:"blocklist-bounced-subscribers"`
-	DeleteBounces               *sqlx.Stmt `query:"delete-bounces"`
-	DeleteBouncesBySubscriber   *sqlx.Stmt `query:"delete-bounces-by-subscriber"`
-	GetDBInfo                   string     `query:"get-db-info"`
+	RecordBounce              *sqlx.Stmt `query:"record-bounce"`
+	QueryBounces              string     `query:"query-bounces"`
+	GetBouncedSubscriberIDs   *sqlx.Stmt `query:"get-bounced-subscriber-ids"`
+	DeleteBounces             *sqlx.Stmt `query:"delete-bounces"`
+	DeleteBouncesBySubscriber *sqlx.Stmt `query:"delete-bounces-by-subscriber"`
+	GetDBInfo                 string     `query:"get-db-info"`
 
 	CreateUser         *sqlx.Stmt `query:"create-user"`
 	UpdateUser         *sqlx.Stmt `query:"update-user"`
@@ -138,58 +105,4 @@ type Queries struct {
 	DeleteRole            *sqlx.Stmt `query:"delete-role"`
 	UpsertListPermissions *sqlx.Stmt `query:"upsert-list-permissions"`
 	DeleteListPermission  *sqlx.Stmt `query:"delete-list-permission"`
-}
-
-// compileSubscriberQueryTpl takes an arbitrary WHERE expressions
-// to filter subscribers from the subscribers table and prepares a query
-// out of it using the raw `query-subscribers-template` query template.
-// While doing this, a readonly transaction is created and the query is
-// dry run on it to ensure that it is indeed readonly.
-func (q *Queries) compileSubscriberQueryTpl(searchStr, queryExp string, db *sqlx.DB, subStatus string) (string, error) {
-	tx, err := db.BeginTxx(context.Background(), &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return "", err
-	}
-	defer tx.Rollback()
-
-	// There's an arbitrary query condition.
-	cond := "TRUE"
-	if queryExp != "" {
-		cond = queryExp
-	}
-
-	// Perform the dry run.
-	stmt := strings.ReplaceAll(q.QuerySubscribersTpl, "%query%", cond)
-	if _, err := tx.Exec(stmt, true, pq.Int64Array{}, subStatus, searchStr); err != nil {
-		return "", err
-	}
-
-	return stmt, nil
-}
-
-// compileSubscriberQueryTpl takes an arbitrary WHERE expressions and a subscriber
-// query template that depends on the filter (eg: delete by query, blocklist by query etc.)
-// combines and executes them.
-func (q *Queries) ExecSubQueryTpl(searchStr, queryExp, baseQueryTpl string, listIDs []int, db *sqlx.DB, subStatus string, args ...any) error {
-	// Perform a dry run.
-	filterExp, err := q.compileSubscriberQueryTpl(searchStr, queryExp, db, subStatus)
-	if err != nil {
-		return err
-	}
-
-	if len(listIDs) == 0 {
-		listIDs = []int{}
-	}
-
-	// Insert the subscriber filter query into the target query.
-	stmt := strings.ReplaceAll(baseQueryTpl, "%query%", filterExp)
-
-	// First argument is the boolean indicating if the query is a dry run.
-	a := append([]any{false, pq.Array(listIDs), subStatus, searchStr}, args...)
-
-	// Execute the query on the DB.
-	if _, err := db.Exec(stmt, a...); err != nil {
-		return err
-	}
-	return nil
 }

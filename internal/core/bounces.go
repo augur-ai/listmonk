@@ -1,7 +1,11 @@
 package core
 
 import (
+	"context"
+	"errors"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/knadh/listmonk/models"
@@ -22,8 +26,16 @@ func (c *Core) QueryBounces(campID, subID int, source, orderBy, order string, of
 	}
 
 	out := []models.Bounce{}
+	if orderBy == "campaign_name" {
+		orderBy = "campaigns.name"
+	}
 	stmt := strings.ReplaceAll(c.q.QueryBounces, "%order%", orderBy+" "+order)
-	if err := c.db.Select(&out, stmt, 0, campID, subID, source, offset, limit); err != nil {
+	dbOffset, dbLimit := offset, limit
+	if orderBy == "email" {
+		stmt = strings.ReplaceAll(c.q.QueryBounces, "%order%", "bounces.id")
+		dbOffset, dbLimit = 0, 0
+	}
+	if err := c.db.Select(&out, stmt, 0, campID, subID, source, dbOffset, dbLimit); err != nil {
 		c.log.Printf("error fetching bounces: %v", err)
 		return nil, 0, echo.NewHTTPError(http.StatusInternalServerError,
 			c.i18n.Ts("globals.messages.errorFetching", "name", "{globals.terms.bounce}", "error", pqErrMsg(err)))
@@ -34,6 +46,21 @@ func (c *Core) QueryBounces(campID, subID int, source, orderBy, order string, of
 		total = out[0].Total
 	}
 
+	if err := c.populateBounceSubscribers(out); err != nil {
+		return nil, 0, err
+	}
+	if orderBy == "email" {
+		slices.SortStableFunc(out, func(a, b models.Bounce) int {
+			if order == SortDesc {
+				return strings.Compare(b.Email, a.Email)
+			}
+			return strings.Compare(a.Email, b.Email)
+		})
+		out = out[min(offset, len(out)):]
+		if limit > 0 {
+			out = out[:min(limit, len(out))]
+		}
+	}
 	return out, total, nil
 }
 
@@ -53,6 +80,9 @@ func (c *Core) GetBounce(id int) (models.Bounce, error) {
 
 	}
 
+	if err := c.populateBounceSubscribers(out); err != nil {
+		return models.Bounce{}, err
+	}
 	return out[0], nil
 }
 
@@ -63,36 +93,88 @@ func (c *Core) RecordBounce(b models.Bounce) error {
 		return echo.NewHTTPError(http.StatusBadRequest, c.i18n.Ts("globals.messages.invalidData")+": "+b.Type)
 	}
 
-	_, err := c.q.RecordBounce.Exec(b.SubscriberUUID,
-		b.Email,
-		b.CampaignUUID,
-		b.Type,
-		b.Source,
-		b.Meta,
-		b.CreatedAt,
-		action.Count,
-		action.Action)
-
-	if err != nil {
-		// Ignore the error if it complained of no subscriber.
-		if pqErr, ok := err.(*pq.Error); ok && pqErr.Column == "subscriber_id" {
-			c.log.Printf("bounced subscriber (%s / %s) not found", b.SubscriberUUID, b.Email)
-			return nil
-		}
-
-		c.log.Printf("error recording bounce: %v", err)
+	id, count, err := c.recordBounce(b, action.Count)
+	if err != nil || id == 0 || count < action.Count {
+		return err
 	}
-
-	return err
+	switch action.Action {
+	case "unsubscribe":
+		return c.subs.UnsubscribeAll(context.Background(), id)
+	case "blocklist":
+		return c.BlocklistSubscribers([]int{id})
+	case "delete":
+		return c.DeleteSubscribers([]int{id}, nil)
+	}
+	return nil
 }
 
-// BlocklistBouncedSubscribers blocklists all bounced subscribers.
-func (c *Core) BlocklistBouncedSubscribers() error {
-	if _, err := c.q.BlocklistBouncedSubscribers.Exec(); err != nil {
-		c.log.Printf("error blocklisting bounced subscribers: %v", err)
-		return echo.NewHTTPError(http.StatusInternalServerError, c.i18n.Ts("subscribers.errorBlocklisting", "error", err.Error()))
-	}
+func (c *Core) RecordDeliveryBounce(b models.Bounce) (int64, int, error) {
+	id, count, err := c.recordBounce(b, 0)
+	return int64(id), count, err
+}
 
+func (c *Core) recordBounce(b models.Bounce, maxCount int) (int, int, error) {
+	sub, err := c.subs.Get(context.Background(), b.SubscriberID, b.SubscriberUUID, b.Email)
+	if errors.Is(err, mongo.ErrNoDocuments) ||
+		(err == nil && sub.Status == models.SubscriberStatusBlockListed) {
+		return 0, 0, nil
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	tx, err := c.db.Beginx()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("SELECT pg_advisory_xact_lock(620035, $1::int)", sub.ID); err != nil {
+		return 0, 0, err
+	}
+	var count int
+	if err := tx.Stmtx(c.q.RecordBounce).Get(&count, sub.ID, b.CampaignUUID, b.Type, b.Source, b.Meta, b.CreatedAt, maxCount); err != nil {
+		return 0, 0, err
+	}
+	return sub.ID, count, tx.Commit()
+}
+
+func (c *Core) populateBounceSubscribers(bounces []models.Bounce) error {
+	ids := make([]int, 0, len(bounces))
+	for _, b := range bounces {
+		ids = append(ids, b.SubscriberID)
+	}
+	subs, err := c.subscribersByID(ids)
+	if err != nil {
+		return err
+	}
+	for i := range bounces {
+		sub := subs[bounces[i].SubscriberID]
+		bounces[i].Email, bounces[i].SubscriberUUID, bounces[i].SubscriberStatus = sub.Email, sub.UUID, sub.Status
+	}
+	return nil
+}
+
+func (c *Core) BlocklistBouncedSubscribers() error {
+	var ids []int
+	if err := c.q.GetBouncedSubscriberIDs.Select(&ids); err != nil {
+		return c.subscriberError("errorFetching", err)
+	}
+	return c.BlocklistSubscribers(ids)
+}
+
+func (c *Core) DeleteSubscriberBounces(id int, uuid string) error {
+	if id == 0 {
+		resolved, err := c.subscriberID(uuid)
+		if err != nil {
+			return c.subscriberError("errorFetching", err)
+		}
+		if resolved == nil {
+			return nil
+		}
+		id = resolved.(int)
+	}
+	if _, err := c.q.DeleteBouncesBySubscriber.Exec(id); err != nil {
+		return c.subscriberError("errorDeleting", err)
+	}
 	return nil
 }
 

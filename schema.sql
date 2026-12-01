@@ -59,8 +59,8 @@ DROP INDEX IF EXISTS idx_lists_updated_at; CREATE INDEX idx_lists_updated_at ON 
 
 DROP TABLE IF EXISTS subscriber_lists CASCADE;
 CREATE TABLE subscriber_lists (
-    subscriber_id      INTEGER REFERENCES subscribers(id) ON DELETE CASCADE ON UPDATE CASCADE,
-    list_id            INTEGER NULL REFERENCES lists(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    subscriber_id      INTEGER,
+    list_id            INTEGER NULL,
     meta               JSONB NOT NULL DEFAULT '{}',
     status             subscription_status NOT NULL DEFAULT 'unconfirmed',
 
@@ -72,6 +72,10 @@ CREATE TABLE subscriber_lists (
 DROP INDEX IF EXISTS idx_sub_lists_sub_id; CREATE INDEX idx_sub_lists_sub_id ON subscriber_lists(subscriber_id);
 DROP INDEX IF EXISTS idx_sub_lists_list_id; CREATE INDEX idx_sub_lists_list_id ON subscriber_lists(list_id);
 DROP INDEX IF EXISTS idx_sub_lists_status; CREATE INDEX idx_sub_lists_status ON subscriber_lists(status);
+
+-- List deletions enqueue membership cleanup in the same transaction.
+DROP TABLE IF EXISTS list_membership_cleanup;
+CREATE TABLE list_membership_cleanup (list_id INTEGER PRIMARY KEY);
 
 -- templates
 DROP TABLE IF EXISTS templates CASCADE;
@@ -161,7 +165,7 @@ CREATE TABLE campaign_views (
     campaign_id      INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE ON UPDATE CASCADE,
 
     -- Subscribers may be deleted, but the view counts should remain.
-    subscriber_id    INTEGER NULL REFERENCES subscribers(id) ON DELETE SET NULL ON UPDATE CASCADE,
+    subscriber_id    INTEGER NULL,
     created_at       TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
 DROP INDEX IF EXISTS idx_views_camp_id; CREATE INDEX idx_views_camp_id ON campaign_views(campaign_id);
@@ -213,7 +217,7 @@ CREATE TABLE link_clicks (
     link_id          INTEGER NOT NULL REFERENCES links(id) ON DELETE CASCADE ON UPDATE CASCADE,
 
     -- Subscribers may be deleted, but the link counts should remain.
-    subscriber_id    INTEGER NULL REFERENCES subscribers(id) ON DELETE SET NULL ON UPDATE CASCADE,
+    subscriber_id    INTEGER NULL,
     created_at       TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
 DROP INDEX IF EXISTS idx_clicks_camp_id; CREATE INDEX idx_clicks_camp_id ON link_clicks(campaign_id);
@@ -307,7 +311,7 @@ INSERT INTO settings (key, value) VALUES
 DROP TABLE IF EXISTS bounces CASCADE;
 CREATE TABLE bounces (
     id               SERIAL PRIMARY KEY,
-    subscriber_id    INTEGER NOT NULL REFERENCES subscribers(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    subscriber_id    INTEGER NOT NULL,
     campaign_id      INTEGER NULL REFERENCES campaigns(id) ON DELETE SET NULL ON UPDATE CASCADE,
     type             bounce_type NOT NULL DEFAULT 'hard',
     source           TEXT NOT NULL DEFAULT '',
@@ -325,7 +329,7 @@ CREATE TABLE roles (
     id               SERIAL PRIMARY KEY,
     type             role_type NOT NULL DEFAULT 'user',
     parent_id        INTEGER NULL REFERENCES roles(id) ON DELETE CASCADE ON UPDATE CASCADE,
-    list_id          INTEGER NULL REFERENCES lists(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    list_id          INTEGER NULL,
     permissions      TEXT[] NOT NULL DEFAULT '{}',
     name             TEXT NULL,
     created_at       TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
@@ -366,42 +370,6 @@ DROP INDEX IF EXISTS idx_sessions; CREATE INDEX idx_sessions ON sessions (id, cr
 
 -- materialized views
 
--- dashboard stats
-DROP MATERIALIZED VIEW IF EXISTS mat_dashboard_counts;
-CREATE MATERIALIZED VIEW mat_dashboard_counts AS
-    WITH subs AS (
-        SELECT COUNT(*) AS num, status FROM subscribers GROUP BY status
-    )
-    SELECT NOW() AS updated_at,
-        JSON_BUILD_OBJECT(
-            'subscribers', JSON_BUILD_OBJECT(
-                'total', (SELECT SUM(num) FROM subs),
-                'blocklisted', (SELECT num FROM subs WHERE status='blocklisted'),
-                'orphans', (
-                    SELECT COUNT(id) FROM subscribers
-                    LEFT JOIN subscriber_lists ON (subscribers.id = subscriber_lists.subscriber_id)
-                    WHERE subscriber_lists.subscriber_id IS NULL
-                )
-            ),
-            'lists', JSON_BUILD_OBJECT(
-                'total', (SELECT COUNT(*) FROM lists),
-                'private', (SELECT COUNT(*) FROM lists WHERE type='private'),
-                'public', (SELECT COUNT(*) FROM lists WHERE type='public'),
-                'optin_single', (SELECT COUNT(*) FROM lists WHERE optin='single'),
-                'optin_double', (SELECT COUNT(*) FROM lists WHERE optin='double')
-            ),
-            'campaigns', JSON_BUILD_OBJECT(
-                'total', (SELECT COUNT(*) FROM campaigns),
-                'by_status', (
-                    SELECT JSON_OBJECT_AGG (status, num) FROM
-                    (SELECT status, COUNT(*) AS num FROM campaigns GROUP BY status) r
-                )
-            ),
-            'messages', (SELECT SUM(sent) AS messages FROM campaigns)
-        ) AS data;
-DROP INDEX IF EXISTS mat_dashboard_stats_idx; CREATE UNIQUE INDEX mat_dashboard_stats_idx ON mat_dashboard_counts (updated_at);
-
-
 DROP MATERIALIZED VIEW IF EXISTS mat_dashboard_charts;
 CREATE MATERIALIZED VIEW mat_dashboard_charts AS
     WITH clicks AS (
@@ -436,13 +404,3 @@ CREATE MATERIALIZED VIEW mat_dashboard_charts AS
                                   'campaign_views', COALESCE((SELECT * FROM views), '[]')
                                 ) AS data;
 DROP INDEX IF EXISTS mat_dashboard_charts_idx; CREATE UNIQUE INDEX mat_dashboard_charts_idx ON mat_dashboard_charts (updated_at);
-
--- subscriber counts stats for lists
-DROP MATERIALIZED VIEW IF EXISTS mat_list_subscriber_stats;
-CREATE MATERIALIZED VIEW mat_list_subscriber_stats AS
-    SELECT NOW() AS updated_at, lists.id AS list_id, subscriber_lists.status, COUNT(subscriber_lists.status) AS subscriber_count FROM lists
-    LEFT JOIN subscriber_lists ON (subscriber_lists.list_id = lists.id)
-    GROUP BY lists.id, subscriber_lists.status
-    UNION ALL
-    SELECT NOW() AS updated_at, 0 AS list_id, NULL AS status, COUNT(id) AS subscriber_count FROM subscribers;
-DROP INDEX IF EXISTS mat_list_subscriber_stats_idx; CREATE UNIQUE INDEX mat_list_subscriber_stats_idx ON mat_list_subscriber_stats (list_id, status);

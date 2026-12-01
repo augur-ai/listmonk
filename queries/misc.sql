@@ -2,7 +2,20 @@
 SELECT data FROM mat_dashboard_charts;
 
 -- name: get-dashboard-counts
-SELECT data FROM mat_dashboard_counts;
+SELECT JSON_BUILD_OBJECT(
+    'lists', JSON_BUILD_OBJECT(
+        'total', (SELECT COUNT(*) FROM lists),
+        'private', (SELECT COUNT(*) FROM lists WHERE type = 'private'),
+        'public', (SELECT COUNT(*) FROM lists WHERE type = 'public'),
+        'optin_single', (SELECT COUNT(*) FROM lists WHERE optin = 'single'),
+        'optin_double', (SELECT COUNT(*) FROM lists WHERE optin = 'double')
+    ),
+    'campaigns', JSON_BUILD_OBJECT(
+        'total', (SELECT COUNT(*) FROM campaigns),
+        'by_status', (SELECT JSON_OBJECT_AGG(status, num) FROM (SELECT status, COUNT(*) AS num FROM campaigns GROUP BY status) r)
+    ),
+    'messages', (SELECT SUM(sent) FROM campaigns)
+);
 
 -- name: get-settings
 SELECT JSON_OBJECT_AGG(key, value) AS settings FROM (SELECT * FROM settings ORDER BY key) t;

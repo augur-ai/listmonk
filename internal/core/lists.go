@@ -1,6 +1,9 @@
 package core
 
 import (
+	"context"
+	"encoding/json"
+	"github.com/knadh/listmonk/internal/substore"
 	"net/http"
 
 	"github.com/gofrs/uuid/v5"
@@ -25,16 +28,16 @@ func (c *Core) GetLists(typ, status string, getAll bool, permittedIDs []int) ([]
 			c.i18n.Ts("globals.messages.errorFetching", "name", "{globals.terms.lists}", "error", pqErrMsg(err)))
 	}
 
+	if err := c.populateListCounts(out); err != nil {
+		return nil, err
+	}
+
 	// Replace null tags.
 	for i, l := range out {
 		if l.Tags == nil {
 			out[i].Tags = []string{}
 		}
 
-		// Total counts.
-		for _, c := range l.SubscriberCounts {
-			out[i].SubscriberCount += c
-		}
 	}
 
 	return out, nil
@@ -43,7 +46,10 @@ func (c *Core) GetLists(typ, status string, getAll bool, permittedIDs []int) ([]
 // QueryLists gets multiple lists based on multiple query params. Along with the  paginated and sliced
 // results, the total number of lists in the DB is returned.
 func (c *Core) QueryLists(searchStr, typ, optin, status string, tags []string, orderBy, order string, getAll bool, permittedIDs []int, offset, limit int) ([]models.List, int, error) {
-	_ = c.refreshCache(matListSubStats, false)
+	counts, err := c.listCountsJSON()
+	if err != nil {
+		return nil, 0, err
+	}
 
 	if tags == nil {
 		tags = []string{}
@@ -53,7 +59,7 @@ func (c *Core) QueryLists(searchStr, typ, optin, status string, tags []string, o
 		out            = []models.List{}
 		queryStr, stmt = makeSearchQuery(searchStr, orderBy, order, c.q.QueryLists, listQuerySortFields)
 	)
-	if err := c.db.Select(&out, stmt, 0, "", queryStr, typ, optin, status, pq.StringArray(tags), getAll, pq.Array(permittedIDs), offset, limit); err != nil {
+	if err := c.db.Select(&out, stmt, 0, "", queryStr, typ, optin, status, pq.StringArray(tags), getAll, pq.Array(permittedIDs), offset, limit, counts); err != nil {
 		c.log.Printf("error fetching lists: %v", err)
 		return nil, 0, echo.NewHTTPError(http.StatusInternalServerError,
 			c.i18n.Ts("globals.messages.errorFetching", "name", "{globals.terms.lists}", "error", pqErrMsg(err)))
@@ -83,7 +89,7 @@ func (c *Core) GetList(id int, uuid string) (models.List, error) {
 
 	var res []models.List
 	queryStr, stmt := makeSearchQuery("", "", "", c.q.QueryLists, nil)
-	if err := c.db.Select(&res, stmt, id, uu, queryStr, "", "", "", pq.StringArray{}, true, nil, 0, 1); err != nil {
+	if err := c.db.Select(&res, stmt, id, uu, queryStr, "", "", "", pq.StringArray{}, true, nil, 0, 1, "[]"); err != nil {
 		c.log.Printf("error fetching lists: %v", err)
 		return models.List{}, echo.NewHTTPError(http.StatusInternalServerError,
 			c.i18n.Ts("globals.messages.errorFetching", "name", "{globals.terms.lists}", "error", pqErrMsg(err)))
@@ -94,13 +100,12 @@ func (c *Core) GetList(id int, uuid string) (models.List, error) {
 			c.i18n.Ts("globals.messages.notFound", "name", "{globals.terms.list}"))
 	}
 
+	if err := c.populateListCounts(res); err != nil {
+		return models.List{}, err
+	}
 	out := res[0]
 	if out.Tags == nil {
 		out.Tags = []string{}
-	}
-	// Total counts.
-	for _, c := range out.SubscriberCounts {
-		out.SubscriberCount += c
 	}
 
 	return out, nil
@@ -208,10 +213,51 @@ func (c *Core) DeleteLists(ids []int, query string, getAll bool, permittedIDs []
 		queryStr = makeSearchString(query)
 	}
 
-	if _, err := c.q.DeleteLists.Exec(pq.Array(ids), queryStr, getAll, pq.Array(permittedIDs)); err != nil {
+	_, err := c.q.DeleteLists.Exec(pq.Array(ids), queryStr, getAll, pq.Array(permittedIDs))
+	if err == nil {
+		err = c.clearListMemberships(context.Background())
+	}
+	if err != nil {
 		c.log.Printf("error deleting lists: %v", err)
 		return echo.NewHTTPError(http.StatusInternalServerError,
 			c.i18n.Ts("globals.messages.errorDeleting", "name", "{globals.terms.lists}", "error", pqErrMsg(err)))
 	}
 	return nil
+}
+
+func (c *Core) populateListCounts(lists []models.List) error {
+	counts, err := c.subs.ListCounts(context.Background())
+	if err != nil {
+		return c.subscriberError("errorFetching", err)
+	}
+	byID := make(map[int]models.StringIntMap)
+	for _, count := range counts {
+		if byID[count.ListID] == nil {
+			byID[count.ListID] = models.StringIntMap{}
+		}
+		byID[count.ListID][count.Status] = count.Count
+	}
+	for i := range lists {
+		counts := byID[lists[i].ID]
+		if counts == nil {
+			counts = models.StringIntMap{}
+		}
+		lists[i].SubscriberCounts = counts
+		for _, n := range counts {
+			lists[i].SubscriberCount += n
+		}
+	}
+	return nil
+}
+
+func (c *Core) listCountsJSON() (string, error) {
+	counts, err := c.subs.ListCounts(context.Background())
+	if err != nil {
+		return "", c.subscriberError("errorFetching", err)
+	}
+	if counts == nil {
+		counts = []substore.ListCount{}
+	}
+	b, err := json.Marshal(counts)
+	return string(b), err
 }
